@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality, Tests und Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Show Go version
+        run: go version
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Check that go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          files="$(gofmt -l .)"
+
+          if [ -n "$files" ]; then
+            echo "The following files are not formatted:"
+            echo "$files"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -race ./...
+
+      - name: Build
+        env:
+          CGO_ENABLED: 0
+        run: |
+          mkdir -p dist
+          go build \
+            -trimpath \
+            -o dist/wortkarten \
+            ./cmd/wortkarten
+
+      - name: Generate example PDF
+        run: |
+          ./dist/wortkarten \
+            --output dist/wortkarten-example.pdf \
+            examples/woerter.csv
+
+      - name: Verify generated files
+        shell: bash
+        run: |
+          test -x dist/wortkarten
+          test -s dist/wortkarten-example.pdf
+          test "$(head -c 4 dist/wortkarten-example.pdf)" = "%PDF"
+          test "$(./dist/wortkarten --version)" = "wortkarten development"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wortkarten-linux-amd64
+          path: |
+            dist/wortkarten
+            dist/wortkarten-example.pdf
+          if-no-files-found: error
+
+  docker:
+    name: Docker
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check that the Dockerfile uses the Go version from go.mod
+        shell: bash
+        run: |
+          gomod="$(sed -n 's/^go //p' go.mod)"
+          dockerfile="$(sed -n 's/^ARG GO_VERSION=//p' Dockerfile)"
+
+          if [ -z "$gomod" ] || [ "$gomod" != "$dockerfile" ]; then
+            echo "go.mod requires Go '$gomod', the Dockerfile defaults to '$dockerfile'"
+            exit 1
+          fi
+
+      - name: Build runtime image
+        run: docker build -t wortkarten .
+
+      - name: Check version output
+        run: test "$(docker run --rm wortkarten --version)" = "wortkarten development"
+
+      - name: Generate example PDF as host user
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:/data" \
+            -w /data \
+            wortkarten examples/woerter.csv --output wortkarten.pdf
+
+      - name: Verify generated PDF
+        shell: bash
+        run: |
+          test -s wortkarten.pdf
+          test "$(head -c 4 wortkarten.pdf)" = "%PDF"
+          test "$(stat -c %u wortkarten.pdf)" = "$(id -u)"

@@ -1,0 +1,5 @@
+/build/
+/dist/
+*.pdf
+*.log
+.DS_Store

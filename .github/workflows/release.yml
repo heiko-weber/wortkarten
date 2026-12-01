@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate tag
+        shell: bash
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' is not of the form vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Verify dependencies
+        run: go mod verify
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          files="$(gofmt -l .)"
+
+          if [ -n "$files" ]; then
+            echo "The following files are not formatted:"
+            echo "$files"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -race ./...
+
+  build:
+    name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
+    needs:
+      - verify
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            filename: wortkarten-linux-amd64
+
+          - goos: linux
+            goarch: arm64
+            filename: wortkarten-linux-arm64
+
+          - goos: windows
+            goarch: amd64
+            filename: wortkarten-windows-amd64.exe
+
+          - goos: darwin
+            goarch: amd64
+            filename: wortkarten-darwin-amd64
+
+          - goos: darwin
+            goarch: arm64
+            filename: wortkarten-darwin-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+          FILENAME: ${{ matrix.filename }}
+        run: |
+          mkdir -p dist
+
+          go build \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" \
+            -o "dist/${FILENAME}" \
+            ./cmd/wortkarten
+
+      - name: Check version output
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        shell: bash
+        env:
+          FILENAME: ${{ matrix.filename }}
+        run: |
+          actual="$("./dist/${FILENAME}" --version)"
+          expected="wortkarten ${GITHUB_REF_NAME}"
+
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::--version prints '$actual', expected '$expected'"
+            exit 1
+          fi
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.filename }}
+          path: dist/${{ matrix.filename }}
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs:
+      - build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          sha256sum wortkarten-* > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
+          sha256sum -c SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/wortkarten-linux-amd64
+            dist/wortkarten-linux-arm64
+            dist/wortkarten-windows-amd64.exe
+            dist/wortkarten-darwin-amd64
+            dist/wortkarten-darwin-arm64
+            dist/SHA256SUMS
